@@ -5,19 +5,33 @@
 # Check "ci" do fluxo PR → review → merge. Sem branch protection (plano Free),
 # quem barra merge vermelho é a regra base: conferir o check antes de mergear.
 name: CI
+# Só no PR: rodar de novo na main dobrava o gasto de minutos. Conferir a main à mão:
+# gh workflow run ci.yml
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Commit novo no PR cancela o run do commit anterior (minuto de Actions é pago em
+# repo privado). Run manual tem grupo próprio: nunca é cancelado.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    # Runner próprio na VPS quando o repo tem a variável RUNNER (ex.: "vps");
+    # sem ela, o hospedado do GitHub. Runner próprio não gasta minuto do plano
+    # (docs/runbook-runner-vps.md no cardapio-zap). Só repo privado: em repo público,
+    # PR de qualquer um rodaria código na VPS, então nunca registrar runner lá.
+    runs-on: ${{ github.event.repository.private && vars.RUNNER || 'ubuntu-latest' }}
     steps:
+      # 2 commits: no PR, HEAD é o merge de teste e HEAD^1 é a main.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       # STATE.md só com fato vivo (regra base). Seção de histórico = erro;
       # tamanho é aviso até o arquivo ser enxugado — depois, trocar pra erro.
@@ -32,13 +46,36 @@ jobs:
           n=$(wc -l < STATE.md)
           [ "$n" -le 150 ] || echo "::warning file=STATE.md::STATE.md com $n linhas (limite 150) — enxugar."
 
+      # PR só de documentação (.md da raiz, docs/, .claude/) não instala nem testa.
+      # .md em outra pasta pode ser conteúdo do app: roda tudo. Arquivo citado no
+      # código (teste que lê um .md de docs/) ou no package.json também.
+      - name: só documentação?
+        id: docs
+        if: github.event_name == 'pull_request'
+        run: |
+          files=$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
+          code=$(grep -vE '^[^/]+\.md$|^\.claude/|^docs/.*\.(md|png|jpe?g|webp|gif|svg|pdf|txt)$' <<<"$files" || true)
+          only=true
+          if [ -z "$files" ] || [ -n "$code" ]; then only=false; fi
+          while [ "$only" = true ] && IFS= read -r f; do
+            b=${f##*/}
+            if git grep -qF -e "$b'" -e "$b\"" -e "$b\`" -e "$b?" -- ':!*.md' ':!.claude' ':!.codex' ':!.github' ||
+              git grep -qF -e "$b" -- package.json '*/package.json'; then
+              echo "$f é citado no código: roda tudo"; only=false
+            fi
+          done <<<"$files"
+          echo "só documentação: $only"
+          echo "only=$only" >>"$GITHUB_OUTPUT"
+
       - uses: actions/setup-node@v4
+        if: steps.docs.outputs.only != 'true'
         with:
           node-version: 22
 
       # npm ou pnpm, pelo lockfile. Outro gerenciador falha alto em vez de
       # passar sem rodar nada.
       - name: lint, typecheck, test, build
+        if: steps.docs.outputs.only != 'true'
         run: |
           if [ -f package-lock.json ]; then pm=npm; npm ci
           elif [ -f pnpm-lock.yaml ]; then pm=pnpm; corepack enable; pnpm install --frozen-lockfile
